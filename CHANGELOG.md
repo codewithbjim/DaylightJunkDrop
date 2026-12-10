@@ -1,3 +1,16 @@
+# Junk Drop 1.4.0
+
+- The **Removable items** panel opens beside the loot window. Use the trash icon to delete a
+  stack or the ignore icon to protect the item across all characters.
+- The panel also offers non-quest **white** stacks worth less than 50 silver per stack that
+  fall outside your normal junk rules. Deleting one of these stacks always asks first.
+- `/dropjunk window` opens the panel on its own, without looting. Drag it by its title.
+- `/dropjunk preview` (or **Preview** in `/dui` > Plugins > Junk Drop) shows the panel with
+  sample items next to a pretend loot window. Its buttons are off, so nothing gets deleted.
+- List rows use compact icons with tooltips.
+- The Ignored list shows 10 items at first. **Show all** opens the complete list. In the
+  two-column layout, expanding Ignored keeps the character lists in place.
+
 # Junk Drop 1.3.0
 
 - Your own **junk lists**: one for this character and one for all your characters. Items on

@@ -92,8 +92,25 @@ local function junkValue(bag, slot, info, pins, locks, lockSets)
     return price * count
 end
 
--- The cheapest junk stack under the cap: { bag, slot, itemID, link, count, value }.
-local function findCheapest()
+local function isQuestItem(bag, slot)
+    local fn = C_Container.GetContainerItemQuestInfo
+    if type(fn) ~= "function" then return false end
+    local ok, q = pcall(fn, bag, slot)
+    return ok and type(q) == "table" and (q.isQuestItem or q.questID) and true or false
+end
+
+local function whiteSuggestionValue(bag, slot, info, locks, lockSets)
+    local id = info.itemID
+    if info.quality ~= 1 or type(id) ~= "number" or info.isLocked or info.hasNoValue
+        or lists.ignore[id] or (locks and locks[id] == true)
+        or (lockSets and inEquipmentSet(bag, slot)) or isQuestItem(bag, slot) then return nil end
+    local price = sellPrice(info.hyperlink, id)
+    local value = price and price * (info.stackCount or 1)
+    if value and value > 0 and value < 5000 then return value end
+end
+
+-- Only the loot window opts into white-item suggestions.
+local function findJunkStacks(includeSuggestions)
     local pins = bagsSetting("pins")
     local locks = bagsSetting("locks")
     local lockSets = bagsSetting("lockSets") == true
@@ -103,7 +120,7 @@ local function findCheapest()
     local cap = tonumber(setting("maxSilver")) or 0
     cap = cap > 0 and cap * 100 or nil
 
-    local best
+    local stacks = {}
     for bag = 0, lastBag() do
         local slots = C_Container.GetContainerNumSlots(bag) or 0
         for slot = 1, slots do
@@ -112,14 +129,26 @@ local function findCheapest()
                 local value = junkValue(bag, slot, info, pins, locks, lockSets)
                 -- Items on your own lists skip the cap: you picked them yourself.
                 local capped = cap and not onList(info.itemID)
-                if value and (not capped or value <= cap) and (not best or value < best.value) then
-                    best = { bag = bag, slot = slot, itemID = info.itemID, link = info.hyperlink,
-                             count = info.stackCount or 1, value = value }
+                local removable = value ~= nil and (not capped or value <= cap)
+                if not removable then
+                    value = includeSuggestions and whiteSuggestionValue(bag, slot, info, locks, lockSets)
+                end
+                if value then
+                    stacks[#stacks + 1] = {
+                        bag = bag, slot = slot, itemID = info.itemID, link = info.hyperlink,
+                        count = info.stackCount or 1, value = value, suggested = not removable,
+                    }
                 end
             end
         end
     end
-    return best
+    table.sort(stacks, function(a, b)
+        if a.suggested ~= b.suggested then return not a.suggested end
+        if a.value ~= b.value then return a.value < b.value end
+        if a.bag ~= b.bag then return a.bag < b.bag end
+        return a.slot < b.slot
+    end)
+    return stacks
 end
 
 local function describe(item)
@@ -128,10 +157,24 @@ local function describe(item)
     return text .. " (" .. (item.value > 0 and coins(item.value) or "no value") .. ")"
 end
 
+local function stillRemovable(item)
+    for _, current in ipairs(findJunkStacks(item.suggested)) do
+        if current.bag == item.bag and current.slot == item.slot then
+            return current.itemID == item.itemID and current.link == item.link
+                and current.count == item.count and current.value == item.value
+        end
+    end
+    return false
+end
+
 -- Deletes the item, checking right before that the slot still holds it and the
 -- cursor really picked it up. Never deletes anything else.
 local function destroy(item)
     if InCombatLockdown() or GetCursorInfo() then return end
+    if item.fromLoot and not stillRemovable(item) then
+        say("that stack changed or is protected; select it again.")
+        return
+    end
     local info = C_Container.GetContainerItemInfo(item.bag, item.slot)
     if type(info) ~= "table" or info.itemID ~= item.itemID or info.isLocked then
         say("that item moved; press again.")
@@ -158,6 +201,22 @@ StaticPopupDialogs["DAYLIGHTJUNKDROP_CONFIRM"] = {
     showAlert = true,
 }
 
+local function requestDelete(item)
+    if InCombatLockdown() then
+        say("not during a fight.")
+        return
+    end
+    if GetCursorInfo() then
+        say("your cursor is holding something.")
+        return
+    end
+    if item.suggested or setting("confirm") then
+        StaticPopup_Show("DAYLIGHTJUNKDROP_CONFIRM", describe(item), nil, item)
+    else
+        destroy(item)
+    end
+end
+
 function DaylightJunkDrop_Drop()
     if InCombatLockdown() then
         say("not during a fight.")
@@ -167,17 +226,13 @@ function DaylightJunkDrop_Drop()
         say("your cursor is holding something.")
         return
     end
-    local item = findCheapest()
+    local item = findJunkStacks()[1]
     if not item then
         local cap = tonumber(setting("maxSilver")) or 0
         say(cap > 0 and ("no junk worth " .. coins(cap * 100) .. " or less.") or "no junk to delete.")
         return
     end
-    if setting("confirm") then
-        StaticPopup_Show("DAYLIGHTJUNKDROP_CONFIRM", describe(item), nil, item)
-    else
-        destroy(item)
-    end
+    requestDelete(item)
 end
 
 -- A "Junk Drop" macro for the action bars. Making it again reuses the one already
@@ -259,7 +314,9 @@ end
 -- Redraws Daylight UI's options page when it's open, so the list editor shows
 -- changes made from chat too. Daylight UI has no API call for it, so it's
 -- checked before use and skipped if it ever changes.
+local refreshLootJunk
 local function refreshPanel()
+    if refreshLootJunk then refreshLootJunk() end
     local panel = DaylightUI and DaylightUI.OptionsPanel
     if type(panel) ~= "table" or type(panel.IsShown) ~= "function" or type(panel.Refresh) ~= "function" then return end
     local ok, shown = pcall(panel.IsShown)
@@ -414,6 +471,7 @@ local BTN_H, ADD_W, ALL_W, IGN_W = 20, 44, 58, 56
 local MAIN_W = 520            -- the main column stays this narrow on a wide window
 local SIDE_W, SIDE_MIN, GAP = 250, 190, 24   -- the Ignored column, when it fits beside
 local BAG_ROWS = 6            -- bag items shown before "Show all"
+local IGNORE_ROWS = 10
 
 local function tint(region, key)
     local c = API.Colors()[key]
@@ -439,27 +497,44 @@ local function addFromEditor(row, scope, id)
     return ok
 end
 
--- What each kind of row can do: { key, label, tip, run(id, row) }, right to left.
+local TRASH_ICON = "Interface\\AddOns\\DaylightJunkDrop\\icon.png"
+local IGNORE_ICON = "Interface\\Buttons\\UI-GroupLoot-Pass-Up"
+local SHARE_ICON = API and API.Media("ui-data-social.png")
+
+-- Row actions, right to left: { key, texture, tooltip, run(id, row, line) }.
 local ACTIONS = {
+    loot = {
+        { "delete", TRASH_ICON, "Delete this stack permanently.",
+          function(_, _, line)
+              if line.lootItem then requestDelete(line.lootItem) end
+          end },
+        { "ignore", IGNORE_ICON, "Ignore this item on all characters.",
+          function(id, _, line)
+              if not line.lootItem then return end
+              GameTooltip:Hide()
+              local _, msg = listIgnore(id)
+              say(msg)
+          end },
+    },
     bag = {
-        { "ignore", "Ignore", "Stop suggesting it. Junk Drop never deletes ignored items.",
+        { "ignore", IGNORE_ICON, "Ignore this item on all characters.",
           function(id, row) addFromEditor(row, "ignore", id) end },
-        { "forAll", "For all", "Add it to the junk list all your characters read.",
+        { "forAll", SHARE_ICON, "Add to the junk list for all characters.",
           function(id, row) addFromEditor(row, "all", id) end },
-        { "add", "Add", "Add it to this character's junk list.",
+        { "add", API and API.Media("ui-plus.png"), "Add to this character's junk list.",
           function(id, row) addFromEditor(row, "char", id) end },
     },
     char = {
-        { "remove", "Remove", "Take it off the list.", function(id) listRemove(id) end },
-        { "move", "Share", "Move it to the list for all characters.", function(id) listMove(id, "all") end },
+        { "remove", API and API.Media("ui-close.png"), "Remove from the junk list.", function(id) listRemove(id) end },
+        { "move", SHARE_ICON, "Share with all characters.", function(id) listMove(id, "all") end },
     },
     all = {
-        { "remove", "Remove", "Take it off the list.", function(id) listRemove(id) end },
-        { "move", "Only here", "Move it to this character's list, so your other characters keep it.",
+        { "remove", API and API.Media("ui-close.png"), "Remove from the junk list.", function(id) listRemove(id) end },
+        { "move", API and API.Media("ui-section-character.png"), "Move to this character's junk list.",
           function(id) listMove(id, "char") end },
     },
     ignore = {
-        { "remove", "Unignore", "Stop ignoring it: it can be suggested and deleted again.",
+        { "remove", API and API.Media("ui-reset.png"), "Unignore this item.",
           function(id) listRemove(id) end },
     },
 }
@@ -470,24 +545,29 @@ local SECTIONS = {
     ignore = { title = "Ignored", empty = "Nothing ignored.", noPrice = true },
 }
 
--- A quiet text button: label color at rest, white on hover.
-local function textAction(line, label, tip, onClick)
+local function iconAction(line, texture, tip, onClick)
     local b = CreateFrame("Button", nil, line)
-    b:SetHeight(LINE)
-    b.label = API.Text(b, "small", "CENTER")
-    b.label:SetPoint("CENTER", b, "CENTER", 0, 0)
-    b.label:SetText(label)
-    local w = b.label:GetStringWidth()
-    if type(w) ~= "number" or w <= 0 then w = #label * 6 end
-    b:SetWidth(math.ceil(w) + 12)
-    tint(b.label, "LABEL")
+    b:SetSize(24, LINE)
+    local icon = b:CreateTexture(nil, "ARTWORK")
+    icon:SetSize(14, 14)
+    icon:SetPoint("CENTER")
+    icon:SetTexture(texture)
+    local function rest()
+        local color = API.Colors().LABEL
+        if color then icon:SetVertexColor(color[1], color[2], color[3]) end
+    end
+    rest()
     b:SetScript("OnEnter", function(self)
-        self.label:SetTextColor(1, 1, 1)
+        if texture == TRASH_ICON then
+            icon:SetVertexColor(1, 0.45, 0.45)
+        else
+            icon:SetVertexColor(1, 1, 1)
+        end
         line.hl:Show()
         showTip(self, tip)
     end)
-    b:SetScript("OnLeave", function(self)
-        tint(self.label, "LABEL")
+    b:SetScript("OnLeave", function()
+        rest()
         line.hl:Hide()
         GameTooltip:Hide()
     end)
@@ -517,10 +597,11 @@ local function makeLine(row, kind, noPrice)
     line.act = {}
     local right = nil
     for _, a in ipairs(ACTIONS[kind]) do
-        local key, label, tip, run = a[1], a[2], a[3], a[4]
-        local b = textAction(line, label, tip, function()
-            if line.itemID then run(line.itemID, row) end
-        end)
+        local key, texture, tip, run = unpack(a)
+        local function click()
+            if line.itemID then run(line.itemID, row, line) end
+        end
+        local b = iconAction(line, texture, tip, click)
         if right then b:SetPoint("RIGHT", right, "LEFT", 0, 0) else b:SetPoint("RIGHT", line, "RIGHT", -2, 0) end
         line.act[key] = b
         right = b
@@ -533,7 +614,11 @@ local function makeLine(row, kind, noPrice)
         line.name:SetPoint("RIGHT", right, "LEFT", -6, 0)
     else
         line.price = API.Text(line, "small", "RIGHT")
-        line.price:SetPoint("RIGHT", right, "LEFT", -8, 0)
+        if right then
+            line.price:SetPoint("RIGHT", right, "LEFT", -8, 0)
+        else
+            line.price:SetPoint("RIGHT", line, "RIGHT", -4, 0)
+        end
         line.name:SetPoint("RIGHT", line.price, "LEFT", -8, 0)
     end
 
@@ -542,6 +627,7 @@ local function makeLine(row, kind, noPrice)
         if not self.itemID then return end
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         local _, link = itemInfo(self.itemID)
+        link = self.itemLink or link
         GameTooltip:SetHyperlink(link or ("item:" .. self.itemID))
         GameTooltip:Show()
     end)
@@ -576,13 +662,6 @@ end
 -- added up), cheapest stack total first: { id, count, value }. Skips listed and
 -- ignored items, items locked in Daylight UI's bags, quest items, and items
 -- with no sell price (Hearthstone, conjured food, tools).
-local function isQuestItem(bag, slot)
-    local fn = C_Container.GetContainerItemQuestInfo
-    if type(fn) ~= "function" then return false end
-    local ok, q = pcall(fn, bag, slot)
-    return ok and type(q) == "table" and (q.isQuestItem or q.questID) and true or false
-end
-
 local function whiteBagItems()
     local locks = bagsSetting("locks")
     if type(locks) ~= "table" then locks = nil end
@@ -626,19 +705,56 @@ local function place(row, frame, x, y, w)
     if w then frame:SetWidth(w) end
 end
 
--- A section's small caps title and hairline; returns the y below it.
+-- Collapsed sections (DaylightJunkDropDB.collapsed[key] = true), shared by all characters.
+local function isCollapsed(key)
+    local c = type(DaylightJunkDropDB) == "table" and DaylightJunkDropDB.collapsed
+    return type(c) == "table" and c[key] == true
+end
+
+local function setCollapsed(key, on)
+    if type(DaylightJunkDropDB) ~= "table" then return end
+    if type(DaylightJunkDropDB.collapsed) ~= "table" then DaylightJunkDropDB.collapsed = {} end
+    DaylightJunkDropDB.collapsed[key] = on and true or nil
+end
+
+-- A section's small caps title and hairline; returns the y below it. A
+-- collapsible section gets a chevron before the title, and the whole title
+-- line toggles it.
+local CHEVRON = 12
 local function placeHead(row, sec, x, y, w, text)
+    local tx = x
+    if sec.toggle then
+        local open = not isCollapsed(sec.key)
+        sec.chevron:SetRotation(open and 0 or math.pi / 2)
+        sec.chevron:ClearAllPoints()
+        sec.chevron:SetPoint("BOTTOMLEFT", row, "TOPLEFT", PAD + x, -(y + HEAD_H - 8))
+        place(row, sec.toggle, x, y + 4, w)
+        sec.toggle:SetHeight(HEAD_H - 6)
+        sec.toggle:Show()
+        tx = x + CHEVRON + 4
+    end
     sec.head:ClearAllPoints()
-    sec.head:SetPoint("BOTTOMLEFT", row, "TOPLEFT", PAD + x, -(y + HEAD_H - 8))
-    sec.head:SetWidth(w)
+    sec.head:SetPoint("BOTTOMLEFT", row, "TOPLEFT", PAD + tx, -(y + HEAD_H - 8))
+    sec.head:SetWidth(w - (tx - x))
     sec.head:SetText(text)
     place(row, sec.rule, x, y + HEAD_H - 4, w)
     return y + HEAD_H
 end
 
+-- Hides a section's rows and its empty note (a collapsed section).
+local function hideLines(sec)
+    for _, line in ipairs(sec.pool) do
+        line:Hide()
+        line.itemID = nil
+    end
+    sec.empty:Hide()
+end
+
 -- Draws a list of rows from a pool; entries are { id, count, price }. Returns the y below.
-local function placeLines(row, sec, kind, entries, x, y, w)
-    for i, e in ipairs(entries) do
+local function placeLines(row, sec, kind, entries, x, y, w, limit)
+    local shown = math.min(#entries, limit or #entries)
+    for i = 1, shown do
+        local e = entries[i]
         local line = sec.pool[i]
         if not line then
             line = makeLine(row, kind, SECTIONS[kind] and SECTIONS[kind].noPrice)
@@ -651,11 +767,11 @@ local function placeLines(row, sec, kind, entries, x, y, w)
         line:Show()
         y = y + LINE
     end
-    for i = #entries + 1, #sec.pool do
+    for i = shown + 1, #sec.pool do
         sec.pool[i]:Hide()
         sec.pool[i].itemID = nil
     end
-    if #entries == 0 then
+    if shown == 0 then
         place(row, sec.empty, x + 4, y + 5, w - 4)
         sec.empty:Show()
         y = y + LINE
@@ -679,6 +795,40 @@ local function newSection(row, emptyText)
     return sec
 end
 
+-- Makes a section fold up when its title is clicked; key names it in the saved state.
+local function makeCollapsible(row, sec, key, what)
+    sec.key = key
+    sec.toggle = CreateFrame("Button", nil, row)
+    sec.chevron = row:CreateTexture(nil, "ARTWORK")
+    sec.chevron:SetSize(CHEVRON, CHEVRON)
+    sec.chevron:SetTexture(API.Media("ui-chevron.png"))
+    local function rest()
+        local c = API.Colors().LABEL
+        if c then sec.chevron:SetVertexColor(c[1], c[2], c[3]) end
+        tint(sec.head, "LABEL")
+    end
+    rest()
+    sec.toggle:SetScript("OnEnter", function(self)
+        sec.chevron:SetVertexColor(1, 1, 1)
+        sec.head:SetTextColor(1, 1, 1)
+        showTip(self, isCollapsed(key) and ("Show " .. what .. ".") or ("Hide " .. what .. "."))
+    end)
+    sec.toggle:SetScript("OnLeave", function()
+        rest()
+        GameTooltip:Hide()
+    end)
+    sec.toggle:SetScript("OnClick", function(self)
+        setCollapsed(key, not isCollapsed(key))
+        if PlaySound and SOUNDKIT and SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON then
+            PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
+        end
+        if self:IsMouseOver() then
+            showTip(self, isCollapsed(key) and ("Show " .. what .. ".") or ("Hide " .. what .. "."))
+        end
+        refreshPanel()
+    end)
+end
+
 -- Shift-clicking an item while the editor's box has focus puts it in the box,
 -- like the chat line.
 local editorRow
@@ -700,6 +850,7 @@ local listEditor = {
             all = newSection(row, SECTIONS.all.empty),
             ignore = newSection(row, SECTIONS.ignore.empty),
         }
+        makeCollapsible(row, row.secs.ignore, "ignore", "your ignored items")
         -- Lay out again when the options window is resized (one column or two).
         row:HookScript("OnSizeChanged", function(_, w)
             if type(w) == "number" and math.abs(w - (row.laidW or 0)) > 1 then refreshSoon() end
@@ -769,6 +920,12 @@ local listEditor = {
             row.bagAll = not row.bagAll
             refreshPanel()
         end)
+        row.ignoreMore = API.Button(row, "Show all", BTN_H)
+        row.ignoreMore:SetWidth(110)
+        row.ignoreMore:SetScript("OnClick", function()
+            row.ignoreAll = not row.ignoreAll
+            refreshPanel()
+        end)
     end,
     update = function(row)
         -- Column widths: the main column up to MAIN_W, the Ignored column beside
@@ -828,14 +985,36 @@ local listEditor = {
             return out
         end
         local ignored = entries("ignore")
+        local ignoreHead = "IGNORED  |cffffffff" .. #ignored .. "|r"
+        local function ignoreLines(x, iy, w)
+            if isCollapsed("ignore") then
+                hideLines(secs.ignore)
+                row.ignoreMore:Hide()
+                row.ignoreAll = false
+                return iy
+            end
+            local limit = row.ignoreAll and #ignored or IGNORE_ROWS
+            iy = placeLines(row, secs.ignore, "ignore", ignored, x, iy, w, limit)
+            if #ignored <= IGNORE_ROWS then
+                row.ignoreMore:Hide()
+                row.ignoreAll = false
+                return iy
+            end
+            if row.ignoreMore.text then
+                row.ignoreMore.text:SetText(row.ignoreAll and "Show fewer" or ("Show all " .. #ignored))
+            end
+            place(row, row.ignoreMore, x, iy + 4)
+            row.ignoreMore:Show()
+            return iy + BTN_H + 8
+        end
+        local ignoreBottom = 0
         if beside then
             local x = mainW + GAP
-            local iy = placeHead(row, secs.ignore, x, top, sideW, "IGNORED  |cffffffff" .. #ignored .. "|r")
-            iy = placeLines(row, secs.ignore, "ignore", ignored, x, iy, sideW)
-            y = math.max(y, iy)
+            local iy = placeHead(row, secs.ignore, x, top, sideW, ignoreHead)
+            ignoreBottom = ignoreLines(x, iy, sideW)
         else
-            y = placeHead(row, secs.ignore, 0, y + 6, mainW, "IGNORED  |cffffffff" .. #ignored .. "|r")
-            y = placeLines(row, secs.ignore, "ignore", ignored, 0, y, mainW)
+            y = placeHead(row, secs.ignore, 0, y + 6, mainW, ignoreHead)
+            y = ignoreLines(0, y, mainW)
         end
         y = y + 6
 
@@ -846,21 +1025,283 @@ local listEditor = {
                 SECTIONS[scope].title:upper() .. "  |cffffffff" .. #list .. "|r")
             y = placeLines(row, secs[scope], scope, list, 0, y, mainW)
         end
-        row.total = y + 10
+        row.total = math.max(y, ignoreBottom) + 10
     end,
     height = function(row) return row.total or 200 end,
 }
 
+-- Loot companion --------------------------------------------------------------
+
+local LOOT_WIDTH, LOOT_GAP, LOOT_HEADER, LOOT_MAX_ROWS = 280, 8, 30, 8
+local lootJunk, hookedLoot, lootOpenQueued, mockLoot
+local previewStacks = {
+    { itemID = 117, count = 1, value = 5 },
+    { itemID = 2589, count = 3, value = 39 },
+    { itemID = 765, count = 5, value = 50 },
+}
+
+local function placeLootJunk()
+    local panel = lootJunk
+    local loot = panel.mode == "preview" and mockLoot or hookedLoot
+    if panel.mode == "standalone" then
+        if panel.side ~= "standalone" then
+            panel:ClearAllPoints()
+            if panel.standalonePoint then
+                panel:SetPoint(unpack(panel.standalonePoint))
+            else
+                panel:SetPoint("CENTER", UIParent, "CENTER")
+            end
+            panel.side = "standalone"
+        end
+        return
+    end
+    local left, right, top, bottom = loot:GetLeft(), loot:GetRight(), loot:GetTop(), loot:GetBottom()
+    local side = "right"
+    if left and right and top and bottom then
+        local scale = loot:GetEffectiveScale() / UIParent:GetEffectiveScale()
+        local rightRoom = UIParent:GetWidth() - right * scale
+        local leftRoom = left * scale
+        if rightRoom < LOOT_WIDTH + LOOT_GAP then
+            if leftRoom >= LOOT_WIDTH + LOOT_GAP then
+                side = "left"
+            else
+                local above, below = UIParent:GetHeight() - top * scale, bottom * scale
+                side = above > below and "above" or "below"
+            end
+        end
+    end
+    if panel.side ~= side then
+        panel:ClearAllPoints()
+        if side == "right" then
+            panel:SetPoint("TOPLEFT", loot, "TOPRIGHT", LOOT_GAP, 0)
+        elseif side == "left" then
+            panel:SetPoint("TOPRIGHT", loot, "TOPLEFT", -LOOT_GAP, 0)
+        elseif side == "above" then
+            panel:SetPoint("BOTTOMLEFT", loot, "TOPLEFT", 0, LOOT_GAP)
+        else
+            panel:SetPoint("TOPLEFT", loot, "BOTTOMLEFT", 0, -LOOT_GAP)
+        end
+        panel.side = side
+    end
+end
+
+local function lootWindow()
+    local panel = CreateFrame("Frame", nil, UIParent, "BackdropTemplate")
+    panel:Hide()
+    panel:SetClampedToScreen(true)
+    panel:SetBackdrop({
+        bgFile = "Interface\\Buttons\\WHITE8X8",
+        edgeFile = "Interface\\Buttons\\WHITE8X8", edgeSize = 1,
+    })
+    panel:SetBackdropColor(0.08, 0.08, 0.09, 0.98)
+    panel:SetBackdropBorderColor(0.32, 0.29, 0.26, 1)
+    return panel
+end
+
+local function createLootJunk()
+    local panel = lootWindow()
+    panel:SetWidth(LOOT_WIDTH)
+    local elapsed = 0
+    panel:SetScript("OnUpdate", function(_, dt)
+        if panel.mode ~= "attached" then return end
+        elapsed = elapsed + dt
+        if elapsed < 0.15 then return end
+        elapsed = 0
+        placeLootJunk()
+    end)
+    panel.title = API.Text(panel, "body", "LEFT")
+    panel.title:SetPoint("TOPLEFT", panel, "TOPLEFT", 10, -8)
+    tint(panel.title, "LABEL")
+    panel:SetMovable(true)
+    local header = CreateFrame("Frame", nil, panel)
+    header:SetPoint("TOPLEFT", panel, "TOPLEFT")
+    header:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -32, 0)
+    header:SetHeight(LOOT_HEADER)
+    header:EnableMouse(true)
+    header:RegisterForDrag("LeftButton")
+    header:SetScript("OnDragStart", function()
+        panel:StartMoving()
+        panel.dragging = true
+    end)
+    function panel.StopDrag()
+        if not panel.dragging then return end
+        panel:StopMovingOrSizing()
+        panel:SetUserPlaced(false)
+        local point, relative, relativePoint, x, y = panel:GetPoint()
+        if point then
+            panel.standalonePoint = { point, relative or UIParent, relativePoint or point, x or 0, y or 0 }
+        end
+        panel.dragging = nil
+    end
+    header:SetScript("OnDragStop", panel.StopDrag)
+    panel.dragHeader = header
+    panel.close = API.Close(panel, function() panel:Hide() end, 18)
+    panel.close:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -5, -5)
+    panel:SetScript("OnHide", function()
+        panel.StopDrag()
+        if mockLoot then mockLoot:Hide() end
+        for _, line in ipairs(panel.lines) do
+            if GameTooltip:IsOwned(line) then GameTooltip:Hide() end
+        end
+    end)
+
+    local scroll = CreateFrame("ScrollFrame", nil, panel)
+    scroll:SetPoint("TOPLEFT", panel, "TOPLEFT", 6, -LOOT_HEADER)
+    scroll:SetPoint("BOTTOMRIGHT", panel, "BOTTOMRIGHT", -16, 6)
+    local content = CreateFrame("Frame", nil, scroll)
+    content:SetSize(LOOT_WIDTH - 22, 1)
+    scroll:SetScrollChild(content)
+    panel.scroll, panel.content, panel.lines = scroll, content, {}
+    panel.bar = API.Scroll(scroll, { step = LINE * 2 })
+    panel.empty = API.Text(content, "small", "LEFT")
+    panel.empty:SetPoint("TOPLEFT", content, "TOPLEFT", 4, -4)
+    panel.empty:SetText("No removable items in your bags.")
+    tint(panel.empty, "LABEL")
+    return panel
+end
+
+local function fillLootJunk(resetScroll)
+    local panel = lootJunk
+    local preview = panel.mode == "preview"
+    local stacks = preview and previewStacks or findJunkStacks(true)
+    panel.title:SetText("Removable items (" .. #stacks .. ")" .. (preview and " · Preview" or ""))
+    for i, item in ipairs(stacks) do
+        local line = panel.lines[i]
+        if not line then
+            line = makeLine(panel.content, "loot")
+            local offset = -(i - 1) * LINE
+            line:SetPoint("TOPLEFT", panel.content, "TOPLEFT", 0, offset)
+            line:SetPoint("TOPRIGHT", panel.content, "TOPRIGHT", 0, offset)
+            line.stripe:SetShown(i % 2 == 0)
+            panel.lines[i] = line
+        end
+        if GameTooltip:IsOwned(line) and (line.itemID ~= item.itemID or line.itemLink ~= item.link) then
+            GameTooltip:Hide()
+        end
+        fillLine(line, item.itemID, item.count, item.value)
+        line.itemLink = item.link
+        line.lootItem = nil
+        if not preview then
+            item.fromLoot = true
+            line.lootItem = item
+        end
+        for _, action in pairs(line.act) do
+            action:SetEnabled(not preview)
+            action:SetAlpha(preview and 0.5 or 1)
+        end
+        if item.value == 0 then line.price:SetText("No value") end
+        line:Show()
+    end
+    for i = #stacks + 1, #panel.lines do
+        local line = panel.lines[i]
+        if GameTooltip:IsOwned(line) then GameTooltip:Hide() end
+        line.lootItem = nil
+        line:Hide()
+    end
+    panel.empty:SetShown(#stacks == 0)
+    panel.content:SetHeight(math.max(1, #stacks) * LINE)
+    panel:SetHeight(LOOT_HEADER + math.max(1, math.min(LOOT_MAX_ROWS, #stacks)) * LINE + 6)
+    if resetScroll then panel.bar.To(0, false) else panel.bar.Update() end
+end
+
+refreshLootJunk = function()
+    if lootJunk and lootJunk:IsShown() then
+        fillLootJunk(false)
+        placeLootJunk()
+    end
+end
+
+local function openLootJunk(mode)
+    lootJunk = lootJunk or createLootJunk()
+    lootJunk.StopDrag()
+    if lootJunk.mode ~= mode then lootJunk.side = nil end
+    lootJunk.mode = mode
+    lootJunk.dragHeader:SetShown(mode == "standalone")
+    lootJunk.close:SetShown(mode ~= "attached")
+    if mode == "attached" then
+        lootJunk:SetFrameStrata(hookedLoot:GetFrameStrata())
+        lootJunk:SetFrameLevel(hookedLoot:GetFrameLevel() + 1)
+    else
+        lootJunk:SetFrameStrata("DIALOG")
+        lootJunk:SetFrameLevel(50)
+    end
+    placeLootJunk()
+    fillLootJunk(true)
+    lootJunk:Show()
+end
+
+local function toggleLootJunk(mode)
+    if not (API and API.major == 1 and type(API.Scroll) == "function") then
+        say("the loot panel needs a newer version of Daylight UI.")
+        return
+    end
+    if lootJunk and lootJunk:IsShown() and lootJunk.mode == mode then
+        lootJunk:Hide()
+        return
+    end
+    if mode == "preview" then
+        if not mockLoot then
+            mockLoot = lootWindow()
+            mockLoot:SetSize(180, 88)
+            mockLoot:SetPoint("TOPLEFT", UIParent, "CENTER", -(180 + LOOT_GAP + LOOT_WIDTH) / 2, 80)
+            mockLoot:SetFrameStrata("DIALOG")
+            local label = API.Text(mockLoot, "body", "LEFT")
+            label:SetPoint("TOPLEFT", mockLoot, "TOPLEFT", 10, -10)
+            label:SetText("Loot preview")
+            local sample = API.Text(mockLoot, "small", "LEFT")
+            sample:SetPoint("TOPLEFT", label, "BOTTOMLEFT", 0, -12)
+            sample:SetText("Linen Cloth x2")
+        end
+        mockLoot:Show()
+    elseif mockLoot then
+        mockLoot:Hide()
+    end
+    openLootJunk(mode)
+end
+
+local function showLootJunk()
+    if lootOpenQueued then return end
+    lootOpenQueued = true
+    -- Loot-under-mouse and movers can finish positioning after OnShow.
+    C_Timer.After(0, function()
+        lootOpenQueued = nil
+        if not hookedLoot:IsVisible() then return end
+        if lootJunk and lootJunk:IsShown() and lootJunk.mode ~= "attached" then return end
+        openLootJunk("attached")
+    end)
+end
+
+local function hookLootJunk()
+    local loot = _G.LootFrame
+    if hookedLoot or not loot or not loot.HookScript or not loot.IsVisible then return end
+    if not (API and API.major == 1 and type(API.Scroll) == "function") then return end
+    hookedLoot = loot
+    loot:HookScript("OnShow", showLootJunk)
+    loot:HookScript("OnHide", function()
+        if lootJunk and lootJunk.mode == "attached" then lootJunk:Hide() end
+    end)
+    if loot:IsVisible() then showLootJunk() end
+end
+
 local loader = CreateFrame("Frame")
 loader:RegisterEvent("ADDON_LOADED")
+loader:RegisterEvent("PLAYER_LOGIN")
+loader:RegisterEvent("LOOT_OPENED")
 loader:RegisterEvent("GET_ITEM_INFO_RECEIVED")
 loader:RegisterEvent("BAG_UPDATE_DELAYED")
-loader:SetScript("OnEvent", function(_, event, arg)
+loader:RegisterEvent("ITEM_LOCK_CHANGED")
+loader:SetScript("OnEvent", function(_, event, arg, success)
     if event == "ADDON_LOADED" then
         if arg == NAME then loadLists() end
+        hookLootJunk()
+    elseif event == "PLAYER_LOGIN" or event == "LOOT_OPENED" then
+        hookLootJunk()
     elseif event == "BAG_UPDATE_DELAYED" then
         refreshSoon()   -- the bag picker follows what's in the bags
-    elseif type(arg) == "number" and (lists.char[arg] or lists.all[arg]) then
+    elseif lootJunk and lootJunk:IsShown()
+        and (event == "ITEM_LOCK_CHANGED" or (event == "GET_ITEM_INFO_RECEIVED" and success)) then
+        refreshSoon()
+    elseif event == "GET_ITEM_INFO_RECEIVED" and type(arg) == "number" and (lists.char[arg] or lists.all[arg]) then
         refreshSoon()   -- a listed item's name and icon just arrived
     end
 end)
@@ -898,6 +1339,12 @@ if API and API.major == 1 then
                   { label = "Your junk lists",
                     desc = "Items on these lists count as junk whatever their color or price. Pick white items from your bags below, cheapest first, or drop any item in the box (or type its name). Add puts it on this character's list, For all on the list every character reads. Ignore hides it from the suggestions and keeps it safe from Junk Drop, even if it's gray.",
                     items = { listEditor } },
+                  { label = "Loot window", items = {
+                      { type = "button", label = "Simulate looting", text = "Preview",
+                        func = function() toggleLootJunk("preview") end },
+                      { type = "button", label = "Removable items without looting", text = "Open panel",
+                        func = function() toggleLootJunk("standalone") end },
+                  } },
                   { label = "Safety", items = {
                       { type = "toggle", key = "confirm", label = "Ask before deleting",
                         desc = "A yes/no box names the item before it goes." },
@@ -912,6 +1359,8 @@ if API and API.major == 1 then
 end
 
 local HELP = {
+    "/dropjunk preview - toggle a simulated loot window.",
+    "/dropjunk window - toggle the removable items panel without looting.",
     "/dropjunk - delete the cheapest junk stack.",
     "/dropjunk macro - make an action bar macro.",
     "/dropjunk add <item> - put an item on this character's junk list.",
@@ -929,6 +1378,10 @@ function DaylightJunkDrop_Command(rest)
     word = (word or ""):lower()
     if word == "macro" then
         DaylightJunkDrop_MakeMacro()
+    elseif word == "preview" then
+        toggleLootJunk("preview")
+    elseif word == "window" then
+        toggleLootJunk("standalone")
     elseif word == "add" then
         DaylightJunkDrop_ListAdd("char", arg)
     elseif word == "addall" then

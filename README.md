@@ -37,6 +37,22 @@ It never deletes:
 Each delete says what went, and what it was worth, in chat. Turn on **Ask before deleting** for a
 yes/no box first.
 
+## Loot companion
+
+When you loot, a **Removable items** panel opens next to the loot window. It shows your usual
+junk first, sorted by stack value.
+
+- The trash icon deletes the selected stack.
+- The ignore icon protects the item across all characters.
+
+The panel also offers non-quest **white** stacks worth less than 50 silver per stack that fall
+outside your normal junk rules. Deleting one of these stacks always asks first.
+
+- `/dropjunk window` opens the panel without looting. Drag it by its title to move it, and close
+  it with its X.
+- `/dropjunk preview` (or **Preview** in `/dui` > Plugins > Junk Drop) shows the panel with sample
+  items next to a pretend loot window, so you can see how it looks. Its buttons are off there.
+
 ## Your junk lists
 
 There are two lists: one for the character you're on, and one shared by all your characters.
@@ -55,7 +71,9 @@ Edit them in `/dui` > Plugins > Junk Drop > **Your junk lists**:
 - **Ignore** (in the bag list or next to the box) puts an item on the **Ignored** list, shared by
   all characters. Ignored items are left out of the bag list and Junk Drop never deletes them,
   even gray ones. **Unignore** takes it off again. On a wide options window the Ignored list sits
-  beside the bag list.
+  beside the bag list. It shows 10 items at first. Click **Show all** for the complete list.
+
+Hover over a row icon to see what it does.
 
 An item sits on one list at a time. The list for all characters already covers this one, and
 adding an ignored item to a junk list stops ignoring it.
@@ -68,6 +86,7 @@ bags), its item ID, or nothing to use the item on your cursor:
 - `/dropjunk ignore <item>` ignores it.
 - `/dropjunk remove <item>` takes it off every list (and stops ignoring it).
 - `/dropjunk list` shows your lists.
+- `/dropjunk window` and `/dropjunk preview` open the loot companion (see above).
 - `/dropjunk clear` empties this character's list, `/dropjunk clearall` the shared one,
   `/dropjunk clearignored` the ignored one.
 
